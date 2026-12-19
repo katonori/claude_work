@@ -49,46 +49,62 @@ def generate(src, prompt_text, out_png):
     sys.exit("画像が返ってきませんでした: " + (resp.text or ""))
 
 
-def _skeleton_paths(skel):
-    """骨格(1px幅)を、交点・端点の間の点列(1本の線=1本)に分解する。"""
-    h, w = skel.shape
-    pts = set(zip(*np.nonzero(skel)))
-    nbrs = {}
-    for y, x in pts:
-        nbrs[(y, x)] = [
-            (y + dy, x + dx)
-            for dy in (-1, 0, 1)
-            for dx in (-1, 0, 1)
-            if (dy or dx) and (y + dy, x + dx) in pts
-        ]
-    nodes = {p for p, n in nbrs.items() if len(n) != 2}
-    seen = set()  # 使った辺 (frozenset of 2 points)
-    paths = []
+def _skeleton_graph(skel):
+    """骨格を「交点クラスタ」と「その間の線(チェーン)」に分ける。
 
-    def walk(start, nxt):
-        path = [start, nxt]
-        seen.add(frozenset((start, nxt)))
-        prev, cur = start, nxt
-        while cur not in nodes:
-            cands = [n for n in nbrs[cur] if n != prev and frozenset((cur, n)) not in seen]
-            if not cands:
+    戻り値: (chains, node_xy)
+      chains: [(点列[(y,x)...], 始点ノードid or None, 終点ノードid or None)]
+      node_xy: {ノードid: (y, x)}  交点クラスタの重心
+    """
+    from scipy.ndimage import convolve, label
+
+    k = np.ones((3, 3), int)
+    k[1, 1] = 0
+    deg = convolve(skel.astype(int), k, mode="constant") * skel
+    junc = skel & (deg >= 3)
+    jl, nj = label(junc, structure=np.ones((3, 3)))
+    node_xy = {i: tuple(np.argwhere(jl == i).mean(0)) for i in range(1, nj + 1)}
+    rest = skel & ~junc
+    cl, nc = label(rest, structure=np.ones((3, 3)))
+    # 交点クラスタに隣接するノードid を引く
+    jpad = np.pad(jl, 1)
+
+    def touching(y, x):
+        win = jpad[y : y + 3, x : x + 3]
+        return set(win[win > 0].tolist())
+
+    chains = []
+    for ci in range(1, nc + 1):
+        pts = set(map(tuple, np.argwhere(cl == ci)))
+        nb = {
+            p: [
+                (p[0] + dy, p[1] + dx)
+                for dy in (-1, 0, 1)
+                for dx in (-1, 0, 1)
+                if (dy or dx) and (p[0] + dy, p[1] + dx) in pts
+            ]
+            for p in pts
+        }
+        ends = [p for p in pts if len(nb[p]) <= 1]
+        start = ends[0] if ends else next(iter(pts))
+        order, seen, cur = [start], {start}, start
+        while True:
+            nxt = [n for n in nb[cur] if n not in seen]
+            if not nxt:
                 break
-            n = cands[0]
-            seen.add(frozenset((cur, n)))
-            path.append(n)
-            prev, cur = cur, n
-        return path
-
-    for s in nodes:
-        for n in nbrs[s]:
-            if frozenset((s, n)) not in seen:
-                paths.append(walk(s, n))
-    # 閉じた輪(交点も端点もない)
-    for p in pts:
-        if any(frozenset((p, n)) not in seen for n in nbrs[p]):
-            n = next(n for n in nbrs[p] if frozenset((p, n)) not in seen)
-            paths.append(walk(p, n))
-    return paths
+            # 8近傍で複数候補がある場合は4近傍を優先
+            nxt.sort(key=lambda n: abs(n[0] - cur[0]) + abs(n[1] - cur[1]))
+            cur = nxt[0]
+            seen.add(cur)
+            order.append(cur)
+        closed = not ends
+        na = nbv = None
+        if not closed:
+            ta, tb = touching(*order[0]), touching(*order[-1])
+            na = min(ta) if ta else None
+            nbv = min(tb) if tb else None
+        chains.append((order, na, nbv, closed))
+    return chains, node_xy
 
 
 def _smooth_d(pts):
@@ -104,45 +120,75 @@ def _smooth_d(pts):
     return "".join(d)
 
 
-def _merge_and_prune(paths, prune_len):
-    """短い枝(ひげ)を落とし、交点で2本だけが出会う所は1本につなぐ。"""
-    from collections import Counter
+def _build_paths(chains, node_xy, prune_len, straight_deg=140):
+    """短い枝を落とし、交点では「ほぼ真っすぐ続く」線同士だけをつなぐ。"""
+    import math
 
-    def ends_count(ps):
-        c = Counter()
-        for p in ps:
-            c[p[0]] += 1
-            c[p[-1]] += 1
-        return c
+    # 各チェーンを (点列[(y,x)float], 始ノード, 終ノード) にし、端を交点の重心まで延ばす
+    items = []
+    for order, na, nb, closed in chains:
+        pts = [(float(y), float(x)) for y, x in order]
+        if closed:
+            pts.append(pts[0])
+        if na is not None:
+            pts.insert(0, node_xy[na])
+        if nb is not None:
+            pts.append(node_xy[nb])
+        items.append([pts, na, nb])
 
+    # 短い枝(片端が自由端、もう片端が交点)を落とす。2回繰り返す
     for _ in range(2):
-        c = ends_count(paths)
-        keep = []
-        for p in paths:
-            free_a, free_b = c[p[0]] == 1, c[p[-1]] == 1
-            if len(p) < prune_len and (free_a != free_b) and p[0] != p[-1]:
-                continue  # 片端が自由端、もう片端が交点の短い枝
-            keep.append(p)
-        paths = keep
-    # 端点が2本だけ出会う所を連結
+        items = [
+            it
+            for it in items
+            if not (len(it[0]) < prune_len and (it[1] is None) != (it[2] is None))
+        ]
+
+    def tangent(pts, at_start):
+        n = min(len(pts) - 1, 6)
+        p0, p1 = (pts[0], pts[n]) if at_start else (pts[-1], pts[-1 - n])
+        v = (p1[0] - p0[0], p1[1] - p0[1])
+        L = math.hypot(*v) or 1
+        return (v[0] / L, v[1] / L)
+
+    # ノードごとに、端を集めて「いちばん真っすぐ」な組み合わせからつなぐ
     changed = True
     while changed:
         changed = False
-        at = {}
-        for i, p in enumerate(paths):
-            for e in {p[0], p[-1]}:
-                at.setdefault(e, []).append(i)
-        for e, idx in at.items():
-            if len(idx) == 2 and idx[0] != idx[1]:
-                p, q = paths[idx[0]], paths[idx[1]]
-                if p[-1] != e:
-                    p = p[::-1]
-                if q[0] != e:
-                    q = q[::-1]
-                paths = [x for k, x in enumerate(paths) if k not in idx] + [p + q[1:]]
+        by_node = {}
+        for i, it in enumerate(items):
+            for side, nid in ((0, it[1]), (1, it[2])):
+                if nid is not None:
+                    by_node.setdefault(nid, []).append((i, side))
+        for nid, ends in by_node.items():
+            best = None
+            for ai in range(len(ends)):
+                for bi in range(ai + 1, len(ends)):
+                    (i, si), (j, sj) = ends[ai], ends[bi]
+                    if i == j:
+                        continue
+                    ta = tangent(items[i][0], si == 0)
+                    tb = tangent(items[j][0], sj == 0)
+                    ang = math.degrees(math.acos(max(-1, min(1, -(ta[0] * tb[0] + ta[1] * tb[1])))))
+                    # ang=0 なら完全な直進
+                    if 180 - ang >= straight_deg or len(ends) == 2 and 180 - ang >= 100:
+                        score = ang
+                        if best is None or score < best[0]:
+                            best = (score, i, si, j, sj)
+            if best:
+                _, i, si, j, sj = best
+                pi, ni_a, ni_b = items[i]
+                pj, nj_a, nj_b = items[j]
+                # i を「終端がnid」、j を「始端がnid」に向きをそろえる
+                if si == 0:
+                    pi, ni_a, ni_b = pi[::-1], ni_b, ni_a
+                if sj == 1:
+                    pj, nj_a, nj_b = pj[::-1], nj_b, nj_a
+                merged = [pi + pj[1:], ni_a, nj_b]
+                items = [it for k, it in enumerate(items) if k not in (i, j)] + [merged]
                 changed = True
                 break
-    return paths
+    return [it[0] for it in items]
 
 
 def trace(png, out_svg, threshold=128, tol=0.6, min_len=6, stroke=None, invert=False, scale=2):
@@ -160,12 +206,14 @@ def trace(png, out_svg, threshold=128, tol=0.6, min_len=6, stroke=None, invert=F
     skel = skeletonize(mask)
     dt = distance_transform_edt(mask)
     gw = np.median(dt[skel]) * 2 if skel.any() else 2
-    raw = [p for p in _skeleton_paths(skel) if len(p) >= min_len * scale]
-    raw = _merge_and_prune(raw, prune_len=max(4, gw * 1.5))
+    chains, node_xy = _skeleton_graph(skel)
+    chains = [c for c in chains if len(c[0]) >= min_len * scale or c[1] is not None or c[2] is not None]
+    raw = _build_paths(chains, node_xy, prune_len=max(4, gw * 1.5))
     out = []
     for p in raw:
         yx = np.array(p, dtype=float)
-        width = stroke if stroke else float(np.median(dt[tuple(np.array(p).T)])) * 2 / scale
+        idx = np.clip(np.round(yx).astype(int), 0, np.array(dt.shape) - 1)
+        width = stroke if stroke else float(np.median(dt[idx[:, 0], idx[:, 1]])) * 2 / scale
         xy = np.stack([yx[:, 1], yx[:, 0]], 1) / scale + 0.5 / scale
         xy = approximate_polygon(xy, tolerance=tol)
         out.append((_smooth_d(xy), max(0.5, width)))
