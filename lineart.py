@@ -134,6 +134,34 @@ def trace(png, out_svg, threshold=128, tol=1.5, min_len=6, stroke=None, invert=F
     print(f"SVG: {out_svg} (パス {len(paths)} 本, 線幅 {stroke:.2f}px)")
 
 
+def trace_fill(png, out_svg, threshold=128, invert=False, turdsize=2, alphamax=1.0, opttol=0.2):
+    """線の輪郭を塗りつぶしパスでトレース(見た目は元のPNGにほぼ一致)。"""
+    import potrace
+
+    gray = np.array(Image.open(png).convert("L"))
+    h, w = gray.shape
+    mask = gray > (255 - threshold) if invert else gray < threshold
+    plist = potrace.Bitmap(~mask).trace(turdsize=turdsize, alphamax=alphamax, opttolerance=opttol)
+    parts = []
+    for curve in plist:
+        sp = curve.start_point
+        d = [f"M{sp.x:.2f} {sp.y:.2f}"]
+        for seg in curve.segments:
+            if seg.is_corner:
+                d.append(f"L{seg.c.x:.2f} {seg.c.y:.2f}L{seg.end_point.x:.2f} {seg.end_point.y:.2f}")
+            else:
+                d.append(f"C{seg.c1.x:.2f} {seg.c1.y:.2f} {seg.c2.x:.2f} {seg.c2.y:.2f} {seg.end_point.x:.2f} {seg.end_point.y:.2f}")
+        parts.append("".join(d) + "Z")
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">\n'
+        f'<rect width="100%" height="100%" fill="#fff"/>\n'
+        f'<path fill="#000" fill-rule="evenodd" d="{"".join(parts)}"/>\n</svg>\n'
+    )
+    with open(out_svg, "w") as f:
+        f.write(svg)
+    print(f"SVG(塗り): {out_svg} (輪郭 {len(parts)} 個)")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -142,6 +170,7 @@ def main():
         s.add_argument("--threshold", type=int, default=128)
         s.add_argument("--tol", type=float, default=1.5, help="簡略化の許容誤差(px)")
         s.add_argument("--stroke", type=float, help="線幅(省略時は自動)")
+        s.add_argument("--mode", choices=["fill", "center"], default="fill", help="fill=見た目そのまま(塗り) / center=中心線(1本=1パス)")
         s.add_argument("--invert", action="store_true", help="黒地に白線のマスク画像を使う")
 
     def add_gen_opts(s):
@@ -170,11 +199,13 @@ def main():
     if a.cmd == "generate":
         generate(a.input, a.prompt, a.output)
     elif a.cmd == "trace":
-        trace(a.input, a.output, a.threshold, a.tol, stroke=a.stroke, invert=a.invert)
+        (trace_fill(a.input, a.output, a.threshold, a.invert) if a.mode == "fill"
+         else trace(a.input, a.output, a.threshold, a.tol, stroke=a.stroke, invert=a.invert))
     else:
         png = a.keep_png or os.path.splitext(a.output)[0] + "_lineart.png"
         generate(a.input, a.prompt, png)
-        trace(png, a.output, a.threshold, a.tol, stroke=a.stroke, invert=a.invert)
+        (trace_fill(png, a.output, a.threshold, a.invert) if a.mode == "fill"
+         else trace(png, a.output, a.threshold, a.tol, stroke=a.stroke, invert=a.invert))
 
 
 if __name__ == "__main__":
