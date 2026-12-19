@@ -104,13 +104,13 @@ def _smooth_d(pts):
     return "".join(d)
 
 
-def trace(png, out_svg, threshold=128, tol=1.5, min_len=6, stroke=None):
+def trace(png, out_svg, threshold=128, tol=1.5, min_len=6, stroke=None, invert=False):
     from skimage.measure import approximate_polygon
     from skimage.morphology import skeletonize
 
     gray = np.array(Image.open(png).convert("L"))
     h, w = gray.shape
-    mask = gray < threshold
+    mask = gray > (255 - threshold) if invert else gray < threshold
     skel = skeletonize(mask)
     # 線の太さ ≒ 面積 / 骨格の長さ。指定がなければこれを線幅にする
     if stroke is None:
@@ -142,6 +142,7 @@ def main():
         s.add_argument("--threshold", type=int, default=128)
         s.add_argument("--tol", type=float, default=1.5, help="簡略化の許容誤差(px)")
         s.add_argument("--stroke", type=float, help="線幅(省略時は自動)")
+        s.add_argument("--invert", action="store_true", help="黒地に白線のマスク画像を使う")
 
     def add_gen_opts(s):
         s.add_argument("--prompt", help="入力画像の代わりに文章から作る")
@@ -169,11 +170,11 @@ def main():
     if a.cmd == "generate":
         generate(a.input, a.prompt, a.output)
     elif a.cmd == "trace":
-        trace(a.input, a.output, a.threshold, a.tol, stroke=a.stroke)
+        trace(a.input, a.output, a.threshold, a.tol, stroke=a.stroke, invert=a.invert)
     else:
         png = a.keep_png or os.path.splitext(a.output)[0] + "_lineart.png"
         generate(a.input, a.prompt, png)
-        trace(png, a.output, a.threshold, a.tol, stroke=a.stroke)
+        trace(png, a.output, a.threshold, a.tol, stroke=a.stroke, invert=a.invert)
 
 
 if __name__ == "__main__":
