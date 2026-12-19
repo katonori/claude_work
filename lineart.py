@@ -104,34 +104,81 @@ def _smooth_d(pts):
     return "".join(d)
 
 
-def trace(png, out_svg, threshold=128, tol=1.5, min_len=6, stroke=None, invert=False):
+def _merge_and_prune(paths, prune_len):
+    """短い枝(ひげ)を落とし、交点で2本だけが出会う所は1本につなぐ。"""
+    from collections import Counter
+
+    def ends_count(ps):
+        c = Counter()
+        for p in ps:
+            c[p[0]] += 1
+            c[p[-1]] += 1
+        return c
+
+    for _ in range(2):
+        c = ends_count(paths)
+        keep = []
+        for p in paths:
+            free_a, free_b = c[p[0]] == 1, c[p[-1]] == 1
+            if len(p) < prune_len and (free_a != free_b) and p[0] != p[-1]:
+                continue  # 片端が自由端、もう片端が交点の短い枝
+            keep.append(p)
+        paths = keep
+    # 端点が2本だけ出会う所を連結
+    changed = True
+    while changed:
+        changed = False
+        at = {}
+        for i, p in enumerate(paths):
+            for e in {p[0], p[-1]}:
+                at.setdefault(e, []).append(i)
+        for e, idx in at.items():
+            if len(idx) == 2 and idx[0] != idx[1]:
+                p, q = paths[idx[0]], paths[idx[1]]
+                if p[-1] != e:
+                    p = p[::-1]
+                if q[0] != e:
+                    q = q[::-1]
+                paths = [x for k, x in enumerate(paths) if k not in idx] + [p + q[1:]]
+                changed = True
+                break
+    return paths
+
+
+def trace(png, out_svg, threshold=128, tol=0.6, min_len=6, stroke=None, invert=False, scale=2):
+    """中心線トレース。1本の線=1パス。線幅はパスごとに元画像から測る。"""
+    from scipy.ndimage import distance_transform_edt
     from skimage.measure import approximate_polygon
     from skimage.morphology import skeletonize
 
-    gray = np.array(Image.open(png).convert("L"))
-    h, w = gray.shape
+    im = Image.open(png).convert("L")
+    w, h = im.size
+    if scale > 1:  # 拡大して滑らかに二値化 → 骨格の位置精度が上がる
+        im = im.resize((w * scale, h * scale), Image.BICUBIC)
+    gray = np.array(im)
     mask = gray > (255 - threshold) if invert else gray < threshold
     skel = skeletonize(mask)
-    # 線の太さ ≒ 面積 / 骨格の長さ。指定がなければこれを線幅にする
-    if stroke is None:
-        stroke = max(1.0, mask.sum() / max(1, skel.sum()))
-    paths = []
-    for p in _skeleton_paths(skel):
-        if len(p) < min_len:
-            continue
-        xy = np.array([(x, y) for y, x in p], dtype=float)
+    dt = distance_transform_edt(mask)
+    gw = np.median(dt[skel]) * 2 if skel.any() else 2
+    raw = [p for p in _skeleton_paths(skel) if len(p) >= min_len * scale]
+    raw = _merge_and_prune(raw, prune_len=max(4, gw * 1.5))
+    out = []
+    for p in raw:
+        yx = np.array(p, dtype=float)
+        width = stroke if stroke else float(np.median(dt[tuple(np.array(p).T)])) * 2 / scale
+        xy = np.stack([yx[:, 1], yx[:, 0]], 1) / scale + 0.5 / scale
         xy = approximate_polygon(xy, tolerance=tol)
-        paths.append(_smooth_d(xy))
-    body = "\n".join(f'<path d="{d}"/>' for d in paths)
+        out.append((_smooth_d(xy), max(0.5, width)))
+    body = "\n".join(f'<path d="{d}" stroke-width="{wd:.2f}"/>' for d, wd in out)
     svg = (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">\n'
         f'<rect width="100%" height="100%" fill="#fff"/>\n'
-        f'<g fill="none" stroke="#000" stroke-width="{stroke:.2f}" stroke-linecap="round" stroke-linejoin="round">\n'
+        f'<g fill="none" stroke="#000" stroke-linecap="round" stroke-linejoin="round">\n'
         f"{body}\n</g>\n</svg>\n"
     )
     with open(out_svg, "w") as f:
         f.write(svg)
-    print(f"SVG: {out_svg} (パス {len(paths)} 本, 線幅 {stroke:.2f}px)")
+    print(f"SVG(中心線): {out_svg} (パス {len(out)} 本)")
 
 
 def trace_fill(png, out_svg, threshold=128, invert=False, turdsize=2, alphamax=1.0, opttol=0.2):
@@ -168,7 +215,7 @@ def main():
 
     def add_trace_opts(s):
         s.add_argument("--threshold", type=int, default=128)
-        s.add_argument("--tol", type=float, default=1.5, help="簡略化の許容誤差(px)")
+        s.add_argument("--tol", type=float, default=0.6, help="簡略化の許容誤差(px)")
         s.add_argument("--stroke", type=float, help="線幅(省略時は自動)")
         s.add_argument("--mode", choices=["fill", "center"], default="fill", help="fill=見た目そのまま(塗り) / center=中心線(1本=1パス)")
         s.add_argument("--invert", action="store_true", help="黒地に白線のマスク画像を使う")
