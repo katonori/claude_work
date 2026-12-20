@@ -1,0 +1,6 @@
+potracer
+pillow
+numpy
+scikit-image
+google-genai
+cairosvg
